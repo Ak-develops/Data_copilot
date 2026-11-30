@@ -26,23 +26,36 @@ logger = get_logger(__name__)
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 
-class Agent:
-    def __init__(self) -> None:
-        api_key = settings.groq_api_key
-        if not api_key:
-            logger.error("Agent initialization failed: GROQ_API_KEY not set")
-            raise ValueError("GROQ_API_KEY not set in .env")
-        self.client = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
-        self.model = settings.groq_model
-        logger.info("Agent initialized | model=%s | base_url=%s", self.model, GROQ_BASE_URL)
+class BaseLLMAgent:
+    """Shared Groq chat client with JSON-mode fallback, thinking-model handling, and JSON parsing."""
 
     # Models whose thinking tokens land in reasoning_content / <think> tags
     # and therefore need reasoning_format="hidden" for JSON mode to work.
     _THINKING_MODEL_PREFIXES = ("qwen3", "qwen/qwen3", "deepseek-r1", "deepseek/r1")
+    _UNSUPPORTED_JSON_MODE_PREFIXES = ("gemma-", "whisper")
+
+    def __init__(self, client: Any = None, model: str | None = None) -> None:
+        if client is None:
+            api_key = settings.groq_api_key
+            if not api_key:
+                logger.error("%s initialization failed: GROQ_API_KEY not set", type(self).__name__)
+                raise ValueError("GROQ_API_KEY not set in .env")
+            client = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+        self.client = client
+        self.model = model or settings.groq_model
+        self._json_mode_rejected = False
+        self._last_finish_reason: str | None = None
+        logger.info("%s initialized | model=%s | base_url=%s", type(self).__name__, self.model, GROQ_BASE_URL)
 
     def _is_thinking_model(self) -> bool:
         m = self.model.lower()
         return any(m.startswith(p) for p in self._THINKING_MODEL_PREFIXES)
+
+    def _supports_json_mode(self) -> bool:
+        if getattr(self, "_json_mode_rejected", False):
+            return False
+        m = self.model.lower()
+        return not any(m.startswith(p) for p in self._UNSUPPORTED_JSON_MODE_PREFIXES)
 
     def _llm(self, messages: list[dict], temperature: float = 0.1,
              max_tokens: int = 1000,
@@ -55,6 +68,7 @@ class Agent:
         We always pass reasoning_format=hidden for those models so the
         thinking tokens are suppressed and the final answer lands in content.
         """
+        self._last_finish_reason = None
         extra: dict[str, Any] = {"tool_choice": "none"}
         if self._is_thinking_model():
             # Suppress chain-of-thought; Groq will put the answer in content.
@@ -67,7 +81,7 @@ class Agent:
             max_tokens=max_tokens,
             extra_body=extra,
         )
-        if json_mode:
+        if json_mode and self._supports_json_mode():
             kwargs["response_format"] = {"type": "json_object"}
 
         logger.debug(
@@ -76,15 +90,35 @@ class Agent:
             len(messages),
             temperature,
             max_tokens,
-            json_mode,
+            "response_format" in kwargs,
         )
         llm_start = time.perf_counter()
         try:
             response = self.client.chat.completions.create(**kwargs)
-        except Exception:
-            llm_ms = (time.perf_counter() - llm_start) * 1000
-            logger.exception("_llm call failed | model=%s | duration=%.1fms", self.model, llm_ms)
-            raise
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if "response_format" in kwargs and any(
+                hint in err_lower
+                for hint in ("response_format", "json_object", "json_validate_failed")
+            ):
+                logger.warning(
+                    "_llm: model=%s rejected response_format=json_object (%s); retrying without response_format",
+                    self.model,
+                    str(exc)[:200],
+                )
+                if "json_validate_failed" not in err_lower:
+                    self._json_mode_rejected = True
+                kwargs.pop("response_format", None)
+                try:
+                    response = self.client.chat.completions.create(**kwargs)
+                except Exception:
+                    llm_ms = (time.perf_counter() - llm_start) * 1000
+                    logger.exception("_llm call failed | model=%s | duration=%.1fms", self.model, llm_ms)
+                    raise
+            else:
+                llm_ms = (time.perf_counter() - llm_start) * 1000
+                logger.exception("_llm call failed | model=%s | duration=%.1fms", self.model, llm_ms)
+                raise
 
         llm_ms = (time.perf_counter() - llm_start) * 1000
         usage = getattr(response, "usage", None)
@@ -94,7 +128,8 @@ class Agent:
             "total_tokens": getattr(usage, "total_tokens", 0) if usage else 0,
         }
         choice = response.choices[0]
-        finish_reason = choice.finish_reason
+        finish_reason = getattr(choice, "finish_reason", None)
+        self._last_finish_reason = finish_reason
 
         logger.info(
             "_llm call end | model=%s | duration=%.1fms | tokens=%d (prompt=%d, completion=%d) | finish_reason=%s",
@@ -110,9 +145,13 @@ class Agent:
         raw_content = choice.message.content or ""
 
         # Fallback: some provider builds / older SDK versions surface the
-        # answer inside reasoning_content when hidden mode isn't honoured.
+        # answer inside reasoning_content/reasoning when hidden mode isn't honoured.
         if not raw_content.strip():
-            reasoning = getattr(choice.message, "reasoning_content", None) or ""
+            reasoning = (
+                getattr(choice.message, "reasoning_content", None)
+                or getattr(choice.message, "reasoning", None)
+                or ""
+            )
             if reasoning.strip():
                 logger.warning(
                     "_llm: content was empty; falling back to reasoning_content "
@@ -136,6 +175,122 @@ class Agent:
             )
 
         return raw_content.strip(), token_usage
+
+    # ── JSON parsing ───────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_json_response(raw: str) -> dict[str, Any]:
+        """
+        Robust JSON parser that handles:
+        - Empty / None content → raises ValueError with a clear message.
+        - Leading <think>...</think> blocks.
+        - Markdown code fences (```json ... ``` or ``` ... ```).
+        - Leading / trailing prose around the outermost { ... } block.
+        - Literal control characters inside strings (fallback with strict=False).
+        Logs the raw content and strips it before calling json.loads().
+        """
+        if not raw or not raw.strip():
+            logger.error("_parse_json_response: received empty/None content from LLM")
+            raise ValueError("LLM returned empty content — cannot parse JSON.")
+
+        cleaned = re.sub(r"^\s*<think>[\s\S]*?</think>\s*", "", raw.strip())
+
+        # Strip Markdown code fences when response isn't already a bare JSON object
+        if not cleaned.startswith("{"):
+            first_brace = cleaned.find("{")
+            fence_open = re.search(r"```(?:json)?\s*", cleaned)
+            if fence_open and (first_brace == -1 or fence_open.start() < first_brace):
+                cleaned = cleaned[fence_open.end():].strip()
+                # If JSON inside the fence is truncated without a closing brace, strip a trailing fence if present
+                if cleaned.endswith("```"):
+                    cleaned = cleaned[:-3].strip()
+                logger.debug("_parse_json_response: stripped markdown fence")
+
+        # Extract outermost { ... } block using a brace-depth walker so that
+        # nested braces inside string values (e.g. Python code) are handled
+        # correctly and not mistaken for the closing brace of the outer object.
+        start = cleaned.find("{")
+        if start != -1:
+            depth = 0
+            in_string = False
+            escape_next = False
+            end: int | None = None
+            for i, ch in enumerate(cleaned[start:], start):
+                if escape_next:
+                    escape_next = False
+                    continue
+                if ch == "\\" and in_string:
+                    escape_next = True
+                    continue
+                if ch == '"':
+                    in_string = not in_string
+                    continue
+                if in_string:
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            if end is not None:
+                extracted = cleaned[start : end + 1]
+                if extracted != cleaned:
+                    logger.debug(
+                        "_parse_json_response: extracted JSON block from prose. "
+                        "Leading chars dropped: %d, trailing chars dropped: %d",
+                        start, len(cleaned) - (end + 1),
+                    )
+                cleaned = extracted
+            else:
+                cleaned = cleaned[start:]
+
+        # Log the raw LLM response (truncated to 500 chars) right before json.loads()
+        logger.debug(
+            "_parse_json_response: raw LLM response (first 500 chars): %s",
+            raw[:500],
+        )
+        if cleaned != raw:
+            logger.debug(
+                "_parse_json_response: attempting json.loads on (first 500 chars): %s",
+                cleaned[:500],
+            )
+
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            if "Invalid control character" in exc.msg:
+                try:
+                    return json.loads(cleaned, strict=False)
+                except json.JSONDecodeError:
+                    pass
+            logger.error(
+                "_parse_json_response: JSONDecodeError at char %d — %s\n"
+                "--- RAW LLM OUTPUT (first 2000 chars) ---\n%s\n--- END RAW OUTPUT ---",
+                exc.pos, exc.msg, raw[:2000],
+            )
+            raise
+
+    # Keep old name as an alias so callers that weren't updated still work.
+    @staticmethod
+    def _parse_json(content: str) -> dict[str, Any]:
+        return BaseLLMAgent._parse_json_response(content)
+
+
+class Agent(BaseLLMAgent):
+    # ── Helpers ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _dataset_date_bounds() -> tuple[str, str, int, int]:
+        """Return (date_min, date_max, min_year, max_year) from the dataset."""
+        try:
+            from model.tools import get_dataset_date_range
+
+            date_min, date_max = get_dataset_date_range()
+            return date_min, date_max, int(date_min[:4]), int(date_max[:4])
+        except Exception:
+            return "2022-01-03", "2026-11-26", 2022, 2026
 
     # ── Step 1: Decide — reuse or create ──────────────────────────
 
@@ -179,10 +334,12 @@ class Agent:
             if candidate else "No existing interface found."
         )
 
+        date_min, date_max, min_year, max_year = self._dataset_date_bounds()
+
         system = f"""You decide how to answer stock queries.
 
 DATASET: indian_stocks.csv (Date, Ticker, Open, High, Low, Close, Volume)
-DATA AVAILABLE: 2022-01-01 to 2024-12-31 (NO 2025 or 2026 data!)
+DATA AVAILABLE: {date_min} to {date_max} (historical data only; use dates within this range)
 
 CRITICAL TICKER FORMAT:
 - All tickers MUST use .NS suffix (NSE stocks)
@@ -234,15 +391,15 @@ WHEN TO CREATE:
 ✗ Completely different analysis type
 
 CRITICAL YEAR EXTRACTION:
-- If query mentions "2022", "2023", or "2024", extract that year
-- If no year mentioned, use latest available (2024)
-- NEVER use 2025 or 2026 (no data!)
+- If query mentions a year between {min_year} and {max_year}, extract that year
+- If no year mentioned, use latest available ({max_year})
+- NEVER use years outside {min_year}-{max_year} (no data!)
 
 OUTPUT (JSON only):
-Reuse: {{"action": "reuse", "interface_name": "<name>", "args": {{"ticker": "TCS.NS", "year": 2024}}}}
+Reuse: {{"action": "reuse", "interface_name": "<name>", "args": {{"ticker": "TCS.NS", "year": {max_year}}}}}
 Create: {{"action": "create", "interface_name": null, "args": null}}
 
-ALWAYS use .NS suffix for tickers and correct year (2022-2024)! RESPOND ONLY WITH JSON. NO EXPLANATIONS."""
+ALWAYS use .NS suffix for tickers and correct year ({min_year}-{max_year})! RESPOND ONLY WITH JSON. NO EXPLANATIONS."""
 
         messages = [{"role": "system", "content": system}]
         if history:
@@ -290,11 +447,12 @@ ALWAYS use .NS suffix for tickers and correct year (2022-2024)! RESPOND ONLY WIT
             }
         """
         total_token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        date_min, date_max, min_year, max_year = self._dataset_date_bounds()
 
         system = f"""You are a Python data analyst. Write a function for the user's stock query.
 
 DATASET: indian_stocks.csv with columns: Date, Ticker, Open, High, Low, Close, Volume
-DATA RANGE: 2022-01-01 to 2024-12-31 (NO 2025 or 2026 data!)
+DATA RANGE: {date_min} to {date_max} (historical data only; use dates within this range)
 
 CRITICAL TICKER FORMAT (MUST USE .NS SUFFIX):
 "TCS" → "TCS.NS"
@@ -321,14 +479,14 @@ RULES:
    import matplotlib.pyplot as plt
 4. Load data: df = _load_data()
 5. ALWAYS use .NS suffix for ticker parameters
-6. ALWAYS use years 2022-2024 only (default to 2024)
+6. ALWAYS use years {min_year}-{max_year} only (default to {max_year})
 7. Charts: save to settings.charts_dir/"file.png", call plt.close(fig), return {{"chart_path": ...}}
 8. Always return a dict
 9. Handle missing tickers with try/except
 
 NAMING EXAMPLES:
 Query: "Plot 50-day MA for TCS" → name="plot_moving_average", args={{"ticker":"TCS.NS", "window":50}}
-Query: "Bajaj Finance 2024 range" → name="get_price_range", args={{"ticker":"BAJFINANCE.NS", "weeks":52}}
+Query: "Bajaj Finance {max_year} range" → name="get_price_range", args={{"ticker":"BAJFINANCE.NS", "weeks":52}}
 Query: "Compare TCS vs Infosys" → name="compare_two_stocks", args={{"ticker1":"TCS.NS", "ticker2":"INFY.NS"}}
 
 OUTPUT — respond with ONLY a raw JSON object (absolutely no markdown fences, no ```json, no prose):
@@ -336,14 +494,23 @@ OUTPUT — respond with ONLY a raw JSON object (absolutely no markdown fences, n
   "name": "function_name",
   "description": "brief description",
   "code": "def function_name(...):\\n    import pandas as pd\\n    ...",
-  "args": {{"ticker": "TCS.NS", "year": 2024}},
-  "test_args": {{"ticker": "TCS.NS", "year": 2024}}
+  "args": {{"ticker": "TCS.NS", "year": {max_year}}},
+  "test_args": {{"ticker": "TCS.NS", "year": {max_year}}}
 }}
 
-CRITICAL: Use .NS suffix and year 2022-2024 in ALL args/test_args.
+CRITICAL: Use .NS suffix and year {min_year}-{max_year} in ALL args/test_args.
 CRITICAL: Your ENTIRE response must be valid JSON — no markdown fences, no explanations."""
 
         for attempt in range(3):
+            if attempt > 0:
+                # Exponential backoff: 1 s, 2 s — reduces Groq 429 rate-limit pressure
+                backoff_seconds = 2 ** (attempt - 1)  # attempt 1 → 1 s, attempt 2 → 2 s
+                logger.info(
+                    "generate_interface: waiting %.1fs before retry (attempt %d/3)",
+                    backoff_seconds, attempt + 1,
+                )
+                time.sleep(backoff_seconds)
+
             logger.info("generate_interface attempt %d/3 | query=%s", attempt + 1, truncate_payload(query, 200))
             try:
                 content, token_usage = self._llm(
@@ -355,12 +522,12 @@ CRITICAL: Your ENTIRE response must be valid JSON — no markdown fences, no exp
                     max_tokens=4096,
                     json_mode=True,
                 )
-                
+
                 # Accumulate token usage
                 total_token_usage["prompt_tokens"] += token_usage.get("prompt_tokens", 0)
                 total_token_usage["completion_tokens"] += token_usage.get("completion_tokens", 0)
                 total_token_usage["total_tokens"] += token_usage.get("total_tokens", 0)
-                
+
                 spec = self._parse_json_response(content)
                 name = spec["name"]
                 code = spec["code"]
@@ -415,20 +582,20 @@ CRITICAL: Your ENTIRE response must be valid JSON — no markdown fences, no exp
             import numpy as np
             from pathlib import Path
             from config import settings
+            from model.tools import _load_data, sandbox_dataset_read_csv
 
             namespace: dict[str, Any] = {
                 "pd": pd, "np": np, "plt": plt, "matplotlib": matplotlib,
                 "Path": Path, "settings": settings,
-                "_load_data": __import__(
-                    "model.tools", fromlist=["_load_data"]
-                )._load_data,
+                "_load_data": _load_data,
                 "logger": logger,
                 "__builtins__": __builtins__,
             }
-            exec(compile(code, f"<test:{name}>", "exec"), namespace)
-            if name not in namespace:
-                return {"success": False, "error": f"Function '{name}' not defined"}
-            result = namespace[name](**test_args)
+            with sandbox_dataset_read_csv():
+                exec(compile(code, f"<test:{name}>", "exec"), namespace)
+                if name not in namespace:
+                    return {"success": False, "error": f"Function '{name}' not defined"}
+                result = namespace[name](**test_args)
             if not isinstance(result, dict):
                 return {"success": False, "error": "Function must return a dict"}
             if "error" in result and result["error"]:
@@ -491,52 +658,3 @@ CRITICAL: Your ENTIRE response must be valid JSON — no markdown fences, no exp
             if "chart_path" in result:
                 return f"✅ Generated chart: {result['chart_path']}", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
             return json.dumps(result, indent=2, default=str)[:500], {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-
-    # ── JSON parsing ───────────────────────────────────────────────
-
-    @staticmethod
-    def _parse_json_response(raw: str) -> dict[str, Any]:
-        """
-        Robust JSON parser that handles:
-        - Empty / None content → raises ValueError with a clear message.
-        - Markdown code fences (```json ... ``` or ``` ... ```).
-        - Leading / trailing prose around the outermost { ... } block.
-        Logs the raw content and strips it before calling json.loads().
-        """
-        if not raw or not raw.strip():
-            logger.error("_parse_json_response: received empty/None content from LLM")
-            raise ValueError("LLM returned empty content — cannot parse JSON.")
-
-        cleaned = raw.strip()
-
-        # Strip Markdown code fences
-        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
-        if fence_match:
-            cleaned = fence_match.group(1).strip()
-            logger.debug("_parse_json_response: stripped markdown fence")
-
-        # Extract outermost { ... } block (handles leading/trailing prose)
-        brace_match = re.search(r"\{[\s\S]*\}", cleaned)
-        if brace_match:
-            extracted = brace_match.group(0)
-            if extracted != cleaned:
-                logger.debug(
-                    "_parse_json_response: extracted JSON block from prose. "
-                    "Leading chars dropped: %d", brace_match.start()
-                )
-            cleaned = extracted
-
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError as exc:
-            logger.error(
-                "_parse_json_response: JSONDecodeError at char %d — %s\n"
-                "--- RAW LLM OUTPUT (first 2000 chars) ---\n%s\n--- END RAW OUTPUT ---",
-                exc.pos, exc.msg, raw[:2000],
-            )
-            raise
-
-    # Keep old name as an alias so callers that weren't updated still work.
-    @staticmethod
-    def _parse_json(content: str) -> dict[str, Any]:
-        return Agent._parse_json_response(content)

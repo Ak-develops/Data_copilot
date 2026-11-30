@@ -25,7 +25,6 @@ TICKERS = [
     "SBIN.NS",         # State Bank of India
     "ASIANPAINT.NS",   # Asian Paints
     "BHARTIARTL.NS",   # Bharti Airtel
-    "TATAMOTORS.NS",   # Tata Motors
     "ADANIENT.NS",     # Adani Enterprises
     "BAJFINANCE.NS",   # Bajaj Finance
     "LT.NS",           # Larsen & Toubro

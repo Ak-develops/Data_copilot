@@ -13,11 +13,13 @@ This implements Phase 1 of the research paper:
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import matplotlib
 matplotlib.use("Agg")
@@ -31,13 +33,67 @@ from logger import get_logger, sanitize_args, truncate_payload
 logger = get_logger(__name__)
 
 # ── Dataset loader ──────────────────────────────────────────────────
+DATA_FILE_PATH: Path = settings.dataset_path
 _df_cache: pd.DataFrame | None = None
+_READ_CSV_LOCK = threading.RLock()
+_READ_CSV_DEPTH = 0
+_SAVED_READ_CSV: Any = None
+
+
+def resolve_dataset_path(filepath_or_buffer: Any) -> Any:
+    """Resolve bare or relative 'indian_stocks.csv' paths to DATA_FILE_PATH."""
+    if isinstance(filepath_or_buffer, (str, Path)):
+        raw = str(filepath_or_buffer).strip()
+        if not raw:
+            return filepath_or_buffer
+        candidate = Path(raw)
+        normalized = raw.replace("\\", "/").lstrip("./").lower()
+        if normalized in {
+            "indian_stocks.csv",
+            "data/indian_stocks.csv",
+            "application/data/indian_stocks.csv",
+        }:
+            return DATA_FILE_PATH
+        if candidate.name.lower() == DATA_FILE_PATH.name.lower() and not candidate.exists():
+            logger.debug("Resolved dataset path %r -> %s", raw, DATA_FILE_PATH)
+            return DATA_FILE_PATH
+    return filepath_or_buffer
+
+
+@contextlib.contextmanager
+def sandbox_dataset_read_csv() -> Iterator[None]:
+    """Wrap pd.read_csv inside execution/test sandboxes to resolve 'indian_stocks.csv'."""
+    global _READ_CSV_DEPTH, _SAVED_READ_CSV
+    with _READ_CSV_LOCK:
+        if _READ_CSV_DEPTH == 0:
+            original_read_csv = pd.read_csv
+            _SAVED_READ_CSV = original_read_csv
+
+            def _wrapped_read_csv(*args: Any, **kwargs: Any) -> pd.DataFrame:
+                if args:
+                    args = (resolve_dataset_path(args[0]), *args[1:])
+                elif "filepath_or_buffer" in kwargs:
+                    kwargs["filepath_or_buffer"] = resolve_dataset_path(
+                        kwargs["filepath_or_buffer"]
+                    )
+                return original_read_csv(*args, **kwargs)
+
+            pd.read_csv = _wrapped_read_csv  # type: ignore[assignment]
+        _READ_CSV_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _READ_CSV_LOCK:
+            _READ_CSV_DEPTH -= 1
+            if _READ_CSV_DEPTH == 0 and _SAVED_READ_CSV is not None:
+                pd.read_csv = _SAVED_READ_CSV  # type: ignore[assignment]
+                _SAVED_READ_CSV = None
 
 
 def _load_data() -> pd.DataFrame:
     global _df_cache
     if _df_cache is None:
-        path = settings.dataset_path
+        path = DATA_FILE_PATH
         if not path.exists():
             raise FileNotFoundError(f"Dataset not found at {path}")
         _df_cache = pd.read_csv(path, parse_dates=["Date"])
@@ -46,12 +102,17 @@ def _load_data() -> pd.DataFrame:
     return _df_cache
 
 
+def get_dataset_date_range() -> tuple[str, str]:
+    """Return (min_date, max_date) ISO date strings from the cached dataset."""
+    df = _load_data()
+    return str(df["Date"].min().date()), str(df["Date"].max().date())
+
+
 def get_dataset_schema() -> str:
     """Return a description of the dataset for the LLM to reason about."""
     df = _load_data()
     tickers = sorted(df["Ticker"].unique().tolist())
-    date_min = str(df["Date"].min().date())
-    date_max = str(df["Date"].max().date())
+    date_min, date_max = get_dataset_date_range()
     
     return (
         f"Dataset: indian_stocks.csv\n"
@@ -182,7 +243,8 @@ class InterfaceLibrary:
             self._registry[name]["call_count"] = \
                 self._registry[name].get("call_count", 0) + 1
             self._save_registry()
-            result = self._functions[name](**args)
+            with sandbox_dataset_read_csv():
+                result = self._functions[name](**args)
             duration_ms = (time.perf_counter() - start) * 1000
             if result is None or result == {}:
                 logger.warning("Tool returned empty result | name=%s | duration=%.1fms", name, duration_ms)

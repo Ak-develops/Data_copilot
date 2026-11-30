@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from logger import get_logger, sanitize_args, truncate_payload
-from model.tools import interface_library
+from model.tools import interface_library, sandbox_dataset_read_csv
 
 logger = get_logger(__name__)
 
@@ -15,7 +15,8 @@ class Executor:
     def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         start = time.perf_counter()
         logger.debug("Executing interface '%s' | args=%s", name, sanitize_args(args))
-        output = interface_library.execute(name, args)
+        with sandbox_dataset_read_csv():
+            output = interface_library.execute(name, args)
         duration_ms = (time.perf_counter() - start) * 1000
         status = "failure" if output.get("error") else "success"
         logger.info(
